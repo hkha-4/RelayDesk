@@ -437,7 +437,13 @@ public static class RelayHostAgent {
   [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] private static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
   [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+  [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
+  [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+  [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int w, int h, IntPtr hdcSrc, int xSrc, int ySrc, int rop);
+  [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint uPeriod);
+  [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint uPeriod);
 
+  private const int SRCCOPY = 0x00CC0020;
   private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
   private const uint MOUSEEVENTF_LEFTUP = 0x0004;
   private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
@@ -453,6 +459,9 @@ public static class RelayHostAgent {
   private static int _top = 0;
   private static int _width = 1920;
   private static int _height = 1080;
+  private static volatile int _targetMs = 16;
+  private static volatile int _maxWidth = 1280;
+  private static volatile int _jpegQuality = 54;
 
   private static void ReleaseAll() {
     mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
@@ -514,6 +523,13 @@ public static class RelayHostAgent {
             if (parts.Length >= 3 && parts[2] == "1") flags |= KEYEVENTF_EXTENDEDKEY;
             keybd_event((byte)vk, 0, flags, UIntPtr.Zero);
           }
+        } else if (cmd == "CFG" && parts.Length == 4) {
+          int mw, q, tm;
+          if (int.TryParse(parts[1], out mw) && int.TryParse(parts[2], out q) && int.TryParse(parts[3], out tm)) {
+            if (mw >= 640 && mw <= 3840) _maxWidth = mw;
+            if (q >= 30 && q <= 90) _jpegQuality = q;
+            if (tm >= 12 && tm <= 100) _targetMs = tm;
+          }
         } else if (cmd == "REL") {
           ReleaseAll();
         }
@@ -535,25 +551,26 @@ public static class RelayHostAgent {
 
   public static void Run() {
     try { SetProcessDPIAware(); } catch {}
+    bool highResTimer = false;
+    try { timeBeginPeriod(1); highResTimer = true; } catch {}
+
     ImageCodecInfo jpegCodec = GetJpegEncoder();
     if (jpegCodec == null) throw new Exception("JPEG encoder unavailable.");
 
+    int activeQuality = _jpegQuality;
     EncoderParameters encParams = new EncoderParameters(1);
-    encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 68L);
+    encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)activeQuality);
 
     Thread inputThread = new Thread(new ThreadStart(InputLoop));
     inputThread.IsBackground = true;
     inputThread.Start();
 
-    Stream stdout = Console.OpenStandardOutput();
-    MemoryStream ms = new MemoryStream(256 * 1024);
+    BufferedStream stdout = new BufferedStream(Console.OpenStandardOutput(), 512 * 1024);
+    MemoryStream ms = new MemoryStream(512 * 1024);
     byte[] header = new byte[12];
     header[0] = 0x52; header[1] = 0x49; header[2] = 0x4D; header[3] = 0x47;
 
     System.Diagnostics.Stopwatch sw = new System.Diagnostics.Stopwatch();
-    int targetMs = 45;
-    int maxWidth = 1920;
-
     Bitmap srcBmp = null; Graphics srcGfx = null;
     Bitmap outBmp = null; Graphics outGfx = null;
     int lastSrcW = 0, lastSrcH = 0, lastOutW = 0, lastOutH = 0;
@@ -561,10 +578,19 @@ public static class RelayHostAgent {
     try {
       while (_running) {
         sw.Restart();
+        int curQuality = _jpegQuality;
+        if (curQuality != activeQuality) {
+          encParams.Dispose();
+          encParams = new EncoderParameters(1);
+          encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)curQuality);
+          activeQuality = curQuality;
+        }
+
         Rectangle b = SystemInformation.VirtualScreen;
         _left = b.Left; _top = b.Top; _width = b.Width; _height = b.Height;
-        if (b.Width <= 0 || b.Height <= 0) { Thread.Sleep(200); continue; }
+        if (b.Width <= 0 || b.Height <= 0) { Thread.Sleep(150); continue; }
 
+        int maxWidth = _maxWidth;
         int outW = b.Width;
         int outH = b.Height;
         if (outW > maxWidth) {
@@ -577,12 +603,16 @@ public static class RelayHostAgent {
           if (srcBmp != null) srcBmp.Dispose();
           if (outGfx != null) outGfx.Dispose();
           if (outBmp != null) outBmp.Dispose();
-          srcBmp = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb);
+          srcBmp = new Bitmap(b.Width, b.Height, PixelFormat.Format32bppRgb);
           srcGfx = Graphics.FromImage(srcBmp);
           if (outW != b.Width || outH != b.Height) {
-            outBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+            outBmp = new Bitmap(outW, outH, PixelFormat.Format32bppRgb);
             outGfx = Graphics.FromImage(outBmp);
-            outGfx.InterpolationMode = InterpolationMode.Bilinear;
+            outGfx.CompositingMode = CompositingMode.SourceCopy;
+            outGfx.CompositingQuality = CompositingQuality.HighSpeed;
+            outGfx.SmoothingMode = SmoothingMode.None;
+            outGfx.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+            outGfx.InterpolationMode = InterpolationMode.Low;
           } else {
             outBmp = null; outGfx = null;
           }
@@ -590,7 +620,18 @@ public static class RelayHostAgent {
           lastOutW = outW; lastOutH = outH;
         }
 
-        srcGfx.CopyFromScreen(b.Left, b.Top, 0, 0, new Size(b.Width, b.Height), CopyPixelOperation.SourceCopy);
+        IntPtr deskDc = GetDC(IntPtr.Zero);
+        if (deskDc != IntPtr.Zero) {
+          IntPtr dstDc = IntPtr.Zero;
+          try {
+            dstDc = srcGfx.GetHdc();
+            BitBlt(dstDc, 0, 0, b.Width, b.Height, deskDc, b.Left, b.Top, SRCCOPY);
+          } finally {
+            if (dstDc != IntPtr.Zero) srcGfx.ReleaseHdc(dstDc);
+            ReleaseDC(IntPtr.Zero, deskDc);
+          }
+        }
+
         ms.SetLength(0);
         if (outBmp != null) {
           outGfx.DrawImage(srcBmp, 0, 0, outW, outH);
@@ -614,11 +655,12 @@ public static class RelayHostAgent {
           stdout.Flush();
         }
 
-        int wait = targetMs - (int)sw.ElapsedMilliseconds;
-        if (wait > 2) Thread.Sleep(wait);
+        int wait = _targetMs - (int)sw.ElapsedMilliseconds;
+        if (wait > 1) Thread.Sleep(wait);
       }
     } finally {
       ReleaseAll();
+      if (highResTimer) { try { timeEndPeriod(1); } catch {} }
       if (srcGfx != null) srcGfx.Dispose();
       if (srcBmp != null) srcBmp.Dispose();
       if (outGfx != null) outGfx.Dispose();
@@ -1015,6 +1057,7 @@ wss.on('connection', (rawWs, req) => {
       button?: number;
       deltaY?: number;
       code?: string;
+      preset?: string;
     };
     try {
       msg = JSON.parse(data.toString()) as typeof msg;
@@ -1130,6 +1173,17 @@ wss.on('connection', (rawWs, req) => {
 
       if (msg.type === 'input:release') {
         sendNativeInput('REL');
+        return;
+      }
+
+      if (msg.type === 'input:preset' && typeof msg.preset === 'string') {
+        if (msg.preset === 'fast') {
+          sendNativeInput('CFG 960 45 16');
+        } else if (msg.preset === 'smooth') {
+          sendNativeInput('CFG 1280 54 16');
+        } else if (msg.preset === 'sharp') {
+          sendNativeInput('CFG 1920 68 16');
+        }
         return;
       }
     }

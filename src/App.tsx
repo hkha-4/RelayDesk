@@ -206,8 +206,11 @@ export default function App() {
   const [fitMode, setFitMode] = useState<'contain' | 'actual'>('contain');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlEnabled, setControlEnabled] = useState(true);
+  const [capturePreset, setCapturePreset] = useState<'fast' | 'smooth' | 'sharp'>('smooth');
   const [captureError, setCaptureError] = useState<string | null>(null);
   const lastMoveSentRef = useRef(0);
+  const imageDecodingRef = useRef(false);
+  const pendingImageRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
 
   const [isBroadcasting, setIsBroadcasting] = useState(false);
   const [broadcastError, setBroadcastError] = useState<string | null>(null);
@@ -260,44 +263,73 @@ export default function App() {
       if (!canvas) return;
       const copy = new Uint8Array(new ArrayBuffer(blobBytes.byteLength));
       copy.set(blobBytes);
-      const blob = new Blob([copy], { type: 'image/jpeg' });
-      if (typeof createImageBitmap === 'function') {
-        createImageBitmap(blob)
-          .then((bitmap) => {
-            if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-              canvas.width = bitmap.width;
-              canvas.height = bitmap.height;
-            }
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.drawImage(bitmap, 0, 0);
-              setHasRenderedFrame(true);
-              tickFps();
-            }
-            bitmap.close();
-          })
-          .catch(() => {});
+
+      if (imageDecodingRef.current) {
+        pendingImageRef.current = copy;
         return;
       }
 
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => {
-        if (canvas.width !== img.width || canvas.height !== img.height) {
-          canvas.width = img.width;
-          canvas.height = img.height;
+      const decodeNext = (frame: Uint8Array<ArrayBuffer>) => {
+        const blob = new Blob([frame], { type: 'image/jpeg' });
+        imageDecodingRef.current = true;
+
+        const finish = () => {
+          imageDecodingRef.current = false;
+          const queued = pendingImageRef.current;
+          if (queued) {
+            pendingImageRef.current = null;
+            decodeNext(queued);
+          }
+        };
+
+        if (typeof createImageBitmap === 'function') {
+          createImageBitmap(blob)
+            .then((bitmap) => {
+              if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+                canvas.width = bitmap.width;
+                canvas.height = bitmap.height;
+              }
+              const ctx = canvas.getContext('2d');
+              if (ctx) {
+                ctx.drawImage(bitmap, 0, 0);
+                setHasRenderedFrame(true);
+                tickFps();
+              }
+              bitmap.close();
+              finish();
+            })
+            .catch(() => {
+              finish();
+            });
+          return;
         }
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(img, 0, 0);
-          setHasRenderedFrame(true);
-          tickFps();
-        }
-        const prev = prevBlobUrlRef.current;
-        prevBlobUrlRef.current = url;
-        if (prev) URL.revokeObjectURL(prev);
+
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+          if (canvas.width !== img.width || canvas.height !== img.height) {
+            canvas.width = img.width;
+            canvas.height = img.height;
+          }
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0);
+            setHasRenderedFrame(true);
+            tickFps();
+          }
+          const prev = prevBlobUrlRef.current;
+          prevBlobUrlRef.current = url;
+          if (prev) URL.revokeObjectURL(prev);
+          finish();
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          finish();
+        };
+        img.src = url;
       };
-      img.src = url;
+
+      decodeNext(copy);
     },
     [tickFps]
   );
@@ -1425,26 +1457,44 @@ export default function App() {
           {streamMeta.active && hasRenderedFrame ? (
             <div className="fixed bottom-4 right-4 flex items-center gap-1.5 bg-slate-900/90 border border-slate-700/80 rounded-lg p-1">
               {streamMeta.remoteControl && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setControlEnabled((prev) => {
-                      const next = !prev;
-                      if (!next && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-                        wsRef.current.send(JSON.stringify({ type: 'input:release' }));
+                <>
+                  <select
+                    aria-label="Capture speed preset"
+                    value={capturePreset}
+                    onChange={(e) => {
+                      const next = e.target.value as 'fast' | 'smooth' | 'sharp';
+                      setCapturePreset(next);
+                      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+                        wsRef.current.send(JSON.stringify({ type: 'input:preset', preset: next }));
                       }
-                      return next;
-                    });
-                  }}
-                  className={`h-7 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 ${
-                    controlEnabled
-                      ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
-                      : 'text-slate-300 hover:bg-slate-800'
-                  }`}
-                >
-                  <MousePointer2 className="w-3 h-3" aria-hidden="true" />
-                  {controlEnabled ? 'Control on' : 'View only'}
-                </button>
+                    }}
+                    className="h-7 px-2 rounded-md border border-slate-700 bg-slate-950 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="fast">Fast</option>
+                    <option value="smooth">Smooth</option>
+                    <option value="sharp">Sharp</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setControlEnabled((prev) => {
+                        const next = !prev;
+                        if (!next && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+                          wsRef.current.send(JSON.stringify({ type: 'input:release' }));
+                        }
+                        return next;
+                      });
+                    }}
+                    className={`h-7 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 ${
+                      controlEnabled
+                        ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
+                        : 'text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <MousePointer2 className="w-3 h-3" aria-hidden="true" />
+                    {controlEnabled ? 'Control on' : 'View only'}
+                  </button>
+                </>
               )}
               <button
                 type="button"
